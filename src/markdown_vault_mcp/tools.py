@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from datetime import date
 from functools import lru_cache
 import json
 import os
@@ -10,6 +11,7 @@ from typing import Any
 
 from mcp.types import EmbeddedResource, ImageContent, TextContent, Tool
 
+from .periodic import PERIODS
 from .repository import LocalMarkdownRepository, RepositoryError
 
 
@@ -68,7 +70,7 @@ def registry() -> RepositoryRegistry:
 
 
 def _text(value: Any) -> ToolResult:
-    return [TextContent(type="text", text=json.dumps(value, ensure_ascii=False, indent=2))]
+    return [TextContent(type="text", text=json.dumps(value, ensure_ascii=False, indent=2, default=str))]
 
 
 def _message(message: str) -> ToolResult:
@@ -202,6 +204,55 @@ def recent_changes(args: dict[str, Any]) -> ToolResult:
     return _text(_repository(args).recent_changes(_integer(args, "limit", 10), _integer(args, "days", 90)))
 
 
+def _day(args: dict[str, Any]) -> date:
+    # The server's local date: in Docker, /etc/localtime must come from the host.
+    value = args.get("date")
+    if value is None:
+        return date.today()
+    if not isinstance(value, str):
+        raise RepositoryError("date must be a YYYY-MM-DD string")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as error:
+        raise RepositoryError("date must be a YYYY-MM-DD string") from error
+
+
+def _period(args: dict[str, Any]) -> str:
+    _require(args, "period")
+    if args["period"] not in PERIODS:
+        raise RepositoryError(f"period must be one of {', '.join(PERIODS)}")
+    return args["period"]
+
+
+def complex_search(args: dict[str, Any]) -> ToolResult:
+    if not isinstance(args.get("query"), dict):
+        raise RepositoryError("query must be a JsonLogic object")
+    return _text(_repository(args).complex_search(args["query"]))
+
+
+def periodic_note(args: dict[str, Any]) -> ToolResult:
+    kind = args.get("type", "content")
+    if kind not in ("content", "metadata"):
+        raise RepositoryError("type must be content or metadata")
+    period, day = _period(args), _day(args)
+    note = _repository(args).periodic_note(period, day)
+    return _message(note["content"]) if kind == "content" else _text(note)
+
+
+RECENT_PERIODIC_LIMIT = 50
+
+
+def recent_periodic_notes(args: dict[str, Any]) -> ToolResult:
+    limit = _integer(args, "limit", 5)
+    if limit > RECENT_PERIODIC_LIMIT:
+        raise RepositoryError(f"limit must not exceed {RECENT_PERIODIC_LIMIT}")
+    include_content = args.get("include_content", False)
+    if not isinstance(include_content, bool):
+        raise RepositoryError("include_content must be a boolean")
+    period, day = _period(args), _day(args)
+    return _text(_repository(args).recent_periodic_notes(period, limit, include_content, day))
+
+
 def _with_repository(properties: dict[str, Any]) -> dict[str, Any]:
     return _repository_schema() | properties
 
@@ -222,8 +273,47 @@ _DEFINITIONS = [
     _tool("markdown_patch", "Patch a heading, block reference, or a top-level frontmatter field in a Markdown file.", _with_repository({"path": _PATH, "operation": {"type": "string", "enum": ["append", "prepend", "replace", "delete"]}, "target_type": {"type": "string", "enum": ["heading", "block", "frontmatter"]}, "target": {"type": "string"}, "content": _CONTENT}), ["path", "operation", "target_type", "target", "content"], patch),
     _tool("markdown_delete", "Delete a Markdown file. The caller must explicitly confirm the irreversible operation.", _with_repository({"path": _PATH, "confirm": {"type": "boolean"}}), ["path", "confirm"], delete),
     _tool("markdown_search_by_tag", "Find Markdown files with an exact inline or frontmatter tag.", _with_repository({"tag": {"type": "string"}, "directory": _PATH}), ["tag"], search_by_tag),
-    _tool("markdown_get_frontmatter", "Read simple YAML frontmatter from a Markdown file.", _with_repository({"path": _PATH}), ["path"], get_frontmatter),
+    _tool("markdown_get_frontmatter", "Read the YAML frontmatter of a Markdown file, dates kept as text; empty when absent or invalid.", _with_repository({"path": _PATH}), ["path"], get_frontmatter),
     _tool("markdown_recent_changes", "List recently modified Markdown files.", _with_repository({"limit": {"type": "integer", "default": 10}, "days": {"type": "integer", "default": 90}}), [], recent_changes),
+    _tool(
+        "markdown_complex_search",
+        "Find notes with a JsonLogic rule, as Obsidian's Local REST API does. Each note is "
+        "{path, content, frontmatter, tags, stat: {ctime, mtime, size}}; tags carry no '#'. Standard JsonLogic plus "
+        "'glob' (`*` also crosses '/') and 'regexp' (searched anywhere in the value). Returns the notes whose result "
+        "is truthy. Examples: {\"glob\": [\"Projects/*.md\", {\"var\": \"path\"}]}; "
+        "{\"and\": [{\"in\": [\"python\", {\"var\": \"tags\"}]}, {\"==\": [{\"var\": \"frontmatter.type\"}, \"pivot\"]}]}; "
+        "{\"regexp\": [\"Keaton\", {\"var\": \"content\"}]}.",
+        _with_repository({"query": {"type": "object", "description": "JsonLogic rule."}}),
+        ["query"],
+        complex_search,
+    ),
+    _tool(
+        "markdown_get_periodic_note",
+        "Read the periodic note of the current period (or of `date`), located with the vault's Periodic Notes or "
+        "Daily notes settings, else the plugins' defaults (daily YYYY-MM-DD, weekly gggg-[W]ww, monthly YYYY-MM, "
+        "quarterly YYYY-[Q]Q, yearly YYYY at the root). 'content' returns the Markdown; 'metadata' the path, "
+        "frontmatter, tags, stat and content.",
+        _with_repository({
+            "period": {"type": "string", "enum": list(PERIODS)},
+            "type": {"type": "string", "enum": ["content", "metadata"], "default": "content"},
+            "date": {"type": "string", "format": "date", "description": "YYYY-MM-DD inside the wanted period; default today."},
+        }),
+        ["period"],
+        periodic_note,
+    ),
+    _tool(
+        "markdown_get_recent_periodic_notes",
+        "List the most recent periodic notes of a period, newest first, up to the current period (or the one "
+        "holding `date`).",
+        _with_repository({
+            "period": {"type": "string", "enum": list(PERIODS)},
+            "limit": {"type": "integer", "default": 5, "minimum": 1, "maximum": RECENT_PERIODIC_LIMIT},
+            "include_content": {"type": "boolean", "default": False},
+            "date": {"type": "string", "format": "date", "description": "YYYY-MM-DD; default today."},
+        }),
+        ["period"],
+        recent_periodic_notes,
+    ),
 ]
 
 TOOL_DEFINITIONS = {tool.name: (tool, handler) for tool, handler in _DEFINITIONS}

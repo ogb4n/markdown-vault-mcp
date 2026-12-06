@@ -10,20 +10,46 @@ from __future__ import annotations
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import threading
 from typing import Any
 
+import yaml
+
+from . import jsonlogic
+from .periodic import PeriodicError, PeriodSettings, note_path, parse_date, period_start, settings_for
+
 
 # Reading a note can mean a download from a cloud mount (about half a second each, cold): a search
 # reads them side by side. Plain disk reads gain nothing and lose little.
 READ_WORKERS = 16
 
-TAG_PATTERN = re.compile(r"(?<![\w/])#([\w/-]+)")
+# Obsidian only reads a tag after a space or at the start of a line: not `(#anchor)` nor `${#array}`.
+TAG_PATTERN = re.compile(r"(?<!\S)#([\w/-]+)")
 HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+NOT_PROSE_PATTERN = re.compile(r"^[ \t]*(```|~~~).*?^[ \t]*\1|`[^`\n]*`|%%.*?%%|<!--.*?-->", re.DOTALL | re.MULTILINE)
+FRONTMATTER_PATTERN = re.compile(r"---\r?\n(.*?)(?:^|\r?\n)---[ \t]*(?:\r?\n|$)", re.DOTALL | re.MULTILINE)
+
+
+class _FrontmatterLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):  # type: ignore[misc]
+    """Safe YAML that keeps dates as written: Obsidian hands `updated: 2026-12-06` over as text."""
+
+    def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+        # Obsidian rejects the whole frontmatter when a key repeats; PyYAML would keep the last one.
+        keys = [self.construct_object(key, deep=deep) for key, _ in node.value]
+        if len(keys) != len(set(map(repr, keys))):
+            raise yaml.constructor.ConstructorError(None, None, "duplicate key", node.start_mark)
+        return super().construct_mapping(node, deep=deep)
+
+
+_FrontmatterLoader.yaml_implicit_resolvers = {
+    first: [(tag, pattern) for tag, pattern in resolvers if tag != "tag:yaml.org,2002:timestamp"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
 
 
 class RepositoryError(RuntimeError):
@@ -215,6 +241,79 @@ class LocalMarkdownRepository:
         ]
         return sorted(recent, key=lambda item: item["modified_at"], reverse=True)[:limit]
 
+    def complex_search(self, rule: Any) -> list[dict[str, Any]]:
+        """Notes for which the JsonLogic rule is truthy, evaluated on the note view Obsidian exposes."""
+        files = [entry for entry in self.list_files() if not entry.is_directory]
+        results: list[dict[str, Any]] = []
+        try:
+            for entry, content in self._contents(files):
+                result = jsonlogic.apply(rule, self._note(entry.path, content))
+                if jsonlogic.truthy(result):
+                    results.append({"filename": entry.path, "result": result})
+        except jsonlogic.JsonLogicError as error:
+            raise RepositoryError(str(error)) from error
+        return results
+
+    def periodic_note(self, period: str, day: date) -> dict[str, Any]:
+        settings = self._period_settings(period)
+        path = note_path(settings, period_start(period, day))
+        try:
+            content = self.read(path).content
+        except RepositoryNotFoundError as error:
+            raise RepositoryNotFoundError(f"No {period} note at '{path}'") from error
+        return self._note(path, content)
+
+    def recent_periodic_notes(self, period: str, limit: int, include_content: bool, today: date) -> list[dict[str, Any]]:
+        """Newest first, up to the current period: a note planned ahead is not a recent one."""
+        settings = self._period_settings(period)
+        current = period_start(period, today)
+        prefix = f"{settings.folder}/" if settings.folder else ""
+        dated: list[tuple[date, str]] = []
+        for entry in self.list_files():
+            if entry.is_directory or not entry.path.startswith(prefix):
+                continue
+            stamp = parse_date(settings.format, entry.path[len(prefix):-len(".md")])
+            if stamp is not None and stamp <= current:
+                dated.append((stamp, entry.path))
+        dated.sort(reverse=True)
+        notes: list[dict[str, Any]] = []
+        for stamp, path in dated[:limit]:
+            note: dict[str, Any] = {"path": path, "date": stamp.isoformat()}
+            if include_content:
+                note["content"] = self.read(path).content
+            notes.append(note)
+        return notes
+
+    def _period_settings(self, period: str) -> PeriodSettings:
+        try:
+            return settings_for(
+                period,
+                self._obsidian_settings("plugins/periodic-notes/data.json"),
+                self._obsidian_settings("daily-notes.json"),
+            )
+        except PeriodicError as error:
+            raise RepositoryError(str(error)) from error
+
+    def _obsidian_settings(self, name: str) -> dict[str, Any] | None:
+        # .obsidian stays hidden from clients; only these plugin settings are read, never returned.
+        try:
+            data = json.loads((self._root / ".obsidian" / name).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _note(self, path: str, content: str) -> dict[str, Any]:
+        """The fields of the Local REST API note view: what JsonLogic rules written for Obsidian address."""
+        stat = self._resolve(path).stat()
+        created = getattr(stat, "st_birthtime", stat.st_ctime)
+        return {
+            "path": path,
+            "content": content,
+            "frontmatter": _frontmatter(content),
+            "tags": _tags(content),
+            "stat": {"ctime": int(created * 1000), "mtime": int(stat.st_mtime * 1000), "size": stat.st_size},
+        }
+
     def _resolve(self, path: str) -> Path:
         target = (self._root / path).resolve() if path else self._root
         # resolve() follows symlinks, so a link pointing outside is caught here
@@ -335,32 +434,34 @@ def _apply_patch(current: str, operation: str, content: str) -> str:
 
 
 def _frontmatter(content: str) -> dict[str, Any]:
-    if not content.startswith("---\n"):
+    """The frontmatter as Obsidian reads it; empty when absent or invalid, as Obsidian ignores it then."""
+    match = FRONTMATTER_PATTERN.match(content)
+    if match is None:
         return {}
-    closing = content.find("\n---\n", 4)
-    if closing < 0:
+    try:
+        data = yaml.load(match.group(1), Loader=_FrontmatterLoader)
+    except yaml.YAMLError:
         return {}
-    result: dict[str, Any] = {}
-    for line in content[4:closing].splitlines():
-        if not line or line.startswith((" ", "\t", "#")) or ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        value = value.strip()
-        if value.startswith("[") and value.endswith("]"):
-            result[key.strip()] = [item.strip().strip("'\"") for item in value[1:-1].split(",") if item.strip()]
-        else:
-            result[key.strip()] = value.strip("'\"")
-    return result
+    return data if isinstance(data, dict) else {}
 
 
-def _tags(content: str) -> set[str]:
-    tags = {match.group(1) for match in TAG_PATTERN.finditer(content)}
-    frontmatter_tags = _frontmatter(content).get("tags")
-    if isinstance(frontmatter_tags, list):
-        tags.update(str(tag).removeprefix("#") for tag in frontmatter_tags)
-    elif isinstance(frontmatter_tags, str):
-        tags.add(frontmatter_tags.removeprefix("#"))
-    return tags
+def _tags(content: str) -> list[str]:
+    """Frontmatter tags then inline ones, in order and without duplicates, like Obsidian lists them."""
+    found: list[str] = []
+    frontmatter = _frontmatter(content)
+    # Obsidian still honours the singular key and comma- or space-separated strings.
+    for value in (frontmatter.get("tags"), frontmatter.get("tag")):
+        items = value if isinstance(value, list) else re.split(r"[,\s]+", value) if isinstance(value, str) else []
+        found.extend(str(item).strip().removeprefix("#") for item in items if item is not None and str(item).strip())
+    # Obsidian skips code, comments and all-digit words such as issue numbers (#12).
+    prose = NOT_PROSE_PATTERN.sub(" ", _body(content))
+    found.extend(tag for tag in (match.group(1) for match in TAG_PATTERN.finditer(prose)) if not tag.isdigit())
+    return list(dict.fromkeys(found))
+
+
+def _body(content: str) -> str:
+    match = FRONTMATTER_PATTERN.match(content)
+    return content[match.end():] if match else content
 
 
 def _etag(stat: os.stat_result) -> str:

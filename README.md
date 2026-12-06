@@ -16,15 +16,26 @@ and a path relative to that repository root.
 | `markdown_list_files`, `markdown_list_directory` | Browse Markdown files and directories |
 | `markdown_get_file`, `markdown_get_files` | Read Markdown |
 | `markdown_search`, `markdown_search_by_tag` | Search text or exact tags |
+| `markdown_complex_search` | JsonLogic rules over each note (`path`, `content`, `frontmatter`, `tags`, `stat`), with `glob` and `regexp` |
 | `markdown_get_frontmatter`, `markdown_recent_changes` | Inspect metadata |
+| `markdown_get_periodic_note`, `markdown_get_recent_periodic_notes` | Daily, weekly, monthly, quarterly and yearly notes |
 | `markdown_append`, `markdown_write`, `markdown_patch` | Create and edit notes |
 | `markdown_delete` | Delete an explicitly confirmed Markdown file |
 
 `markdown_patch` supports headings (with `Parent::Child` paths), Obsidian block
 IDs, and simple top-level YAML frontmatter fields.
 
-Not provided, because they need the Obsidian application: Dataview and
-JsonLogic queries, periodic notes, and commands.
+Periodic notes are found with the vault's own settings
+(`.obsidian/plugins/periodic-notes/data.json`, then `.obsidian/daily-notes.json`
+for days), else the plugins' defaults. Note names are Moment.js formats in the
+English locale (weeks from Sunday for `gggg`/`ww`, ISO for `GGGG`/`WW`). "Today"
+is the server's local date: the compose file mounts the host's `/etc/localtime`.
+
+JsonLogic follows json-logic-js; `regexp` runs Python's `re`, which differs from
+JavaScript on rare constructs.
+
+Not provided, because they need the Obsidian application: Dataview queries and
+commands.
 
 ## Guarantees
 

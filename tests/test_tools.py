@@ -112,3 +112,26 @@ def test_search_limit_can_be_raised(repository):
     hits = json.loads(text(tools.search({"query": "x", "limit": 30, "max_matches_per_file": 2})))
     assert len(hits) == 30 and all("truncated" not in hit for hit in hits)
     assert repository.calls == [("search", "x", 100, 2)]
+
+
+def test_new_tools_validate_their_arguments(repository):
+    with pytest.raises(RepositoryError, match="JsonLogic"):
+        tools.complex_search({"query": "glob"})
+    with pytest.raises(RepositoryError, match="period"):
+        tools.periodic_note({"period": "hourly"})
+    with pytest.raises(RepositoryError, match="date"):
+        tools.periodic_note({"period": "daily", "date": "06/12/2026"})
+    with pytest.raises(RepositoryError, match="limit"):
+        tools.recent_periodic_notes({"period": "daily", "limit": 51})
+    with pytest.raises(RepositoryError, match="include_content"):
+        tools.recent_periodic_notes({"period": "daily", "include_content": "yes"})
+
+
+def test_periodic_note_returns_content_or_metadata(repository, monkeypatch):
+    from datetime import date
+
+    note = {"path": "2026-12-06.md", "content": "# Day", "frontmatter": {}, "tags": [], "stat": {}}
+    monkeypatch.setattr(repository, "periodic_note", lambda period, day: note | {"asked": [period, day.isoformat()]}, raising=False)
+    assert text(tools.periodic_note({"period": "daily", "date": "2026-12-06"})) == "# Day"
+    metadata = json.loads(text(tools.periodic_note({"period": "weekly", "type": "metadata", "date": "2026-12-06"})))
+    assert metadata["asked"] == ["weekly", "2026-12-06"] and metadata["path"] == "2026-12-06.md"

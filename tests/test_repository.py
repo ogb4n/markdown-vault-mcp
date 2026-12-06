@@ -5,6 +5,7 @@ import pytest
 from markdown_vault_mcp.repository import (
     LocalMarkdownRepository,
     RepositoryConflictError,
+    RepositoryError,
     RepositoryNotFoundError,
     RepositoryPathError,
     _frontmatter,
@@ -50,7 +51,55 @@ def test_patch_requires_existing_targets():
 
 def test_frontmatter_and_tags_are_extracted_without_obsidian():
     assert _frontmatter(SOURCE)["title"] == "Demo"
-    assert _tags(SOURCE) == {"notes", "project"}
+    assert _tags(SOURCE) == ["notes", "project"]
+
+
+BLOCK = """---
+title: "Livre: chapitre 1"
+updated: 2026-12-06
+pages: 12
+tags:
+  - livre
+  - "#software-engineering"
+aliases: []
+nested:
+  key: value
+---
+Corps #inline
+"""
+
+
+def test_frontmatter_is_full_yaml_with_dates_kept_as_text():
+    assert _frontmatter(BLOCK) == {
+        "title": "Livre: chapitre 1",
+        "updated": "2026-12-06",
+        "pages": 12,
+        "tags": ["livre", "#software-engineering"],
+        "aliases": [],
+        "nested": {"key": "value"},
+    }
+    assert _tags(BLOCK) == ["livre", "software-engineering", "inline"]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("---\r\ntags: a, b c\r\n---\r\nx", ["a", "b", "c"]),
+        ("---\ntag: seul\n---", ["seul"]),
+        ("---\ntags:\n---\n", []),
+        ("---\n---\n#vide", ["vide"]),
+        ("---\ntags: [z, a]\n---\n#b #z #a", ["z", "a", "b"]),
+        ("[lien](#ancre) ${#tableau[@]} (#paren) a#b\n#oui", ["oui"]),
+        ("#vrai `#inline` %%#commentaire%% #12 #13/ C#\n```css\ncolor: #fff;\n```\n~~~\n#x\n~~~\n#fin", ["vrai", "13/", "fin"]),
+    ],
+)
+def test_tags_follow_obsidian_forms(source, expected):
+    assert _tags(source) == expected
+
+
+@pytest.mark.parametrize("source", ["---\ntitle: [unclosed\n---\n", "---\nnext: a\nnext: b\n---\n", "---\n- a list\n---\n", "no frontmatter", "---\ntitle: x\n"])
+def test_invalid_or_missing_frontmatter_is_empty(source):
+    assert _frontmatter(source) == {}
 
 
 def test_paths_cannot_escape_a_repository():
@@ -175,3 +224,47 @@ def test_concurrent_appends_do_not_lose_lines(tmp_path):
         list(pool.map(lambda number: repository.append("log.md", f"line {number}\n"), range(60)))
     lines = repository.read("log.md").content.splitlines()
     assert sorted(lines) == sorted(f"line {number}" for number in range(60))
+
+
+def test_complex_search_sees_the_obsidian_note_view(vault):
+    rule = {"and": [{"in": ["project", {"var": "tags"}]}, {"==": [{"var": "frontmatter.title"}, "Demo"]}]}
+    assert vault.complex_search(rule) == [{"filename": "Projects/note.md", "result": True}]
+    [hit] = vault.complex_search({"if": [{"in": ["idee", {"var": "tags"}]}, {"var": "stat.size"}, False]})
+    assert hit == {"filename": "root.md", "result": len("Racine #idee\n")}
+    assert vault.complex_search({"glob": [".obsidian/*", {"var": "path"}]}) == []
+
+
+def test_complex_search_reports_an_invalid_rule(vault):
+    with pytest.raises(RepositoryError, match="Unrecognized"):
+        vault.complex_search({"nope": []})
+
+
+def test_periodic_notes_follow_the_vault_settings(tmp_path):
+    import json
+    from datetime import date
+
+    (tmp_path / ".obsidian" / "plugins" / "periodic-notes").mkdir(parents=True)
+    (tmp_path / ".obsidian" / "daily-notes.json").write_text(json.dumps({"folder": "Daily"}), encoding="utf-8")
+    (tmp_path / ".obsidian" / "plugins" / "periodic-notes" / "data.json").write_text(
+        json.dumps({"weekly": {"enabled": True, "folder": "Weeks", "format": "gggg-[W]ww"}}), encoding="utf-8"
+    )
+    (tmp_path / "Daily").mkdir()
+    for day in ("2026-12-01", "2026-12-05", "2026-12-06", "2026-12-24"):
+        (tmp_path / "Daily" / f"{day}.md").write_text(f"---\ntags: [daily]\n---\n{day}\n", encoding="utf-8")
+    (tmp_path / "Daily" / "index.md").write_text("not a day", encoding="utf-8")
+    (tmp_path / "Weeks").mkdir()
+    (tmp_path / "Weeks" / "2026-W50.md").write_text("week", encoding="utf-8")
+    repository = LocalMarkdownRepository("vault", tmp_path)
+    today = date(2026, 12, 6)
+
+    note = repository.periodic_note("daily", today)
+    assert note["path"] == "Daily/2026-12-06.md" and note["tags"] == ["daily"] and "stat" in note
+    assert repository.periodic_note("weekly", date(2026, 12, 9))["content"] == "week"
+    with pytest.raises(RepositoryNotFoundError, match="Daily/2026-12-07.md"):
+        repository.periodic_note("daily", date(2026, 12, 7))
+
+    recent = repository.recent_periodic_notes("daily", 2, False, today)
+    assert recent == [{"path": "Daily/2026-12-06.md", "date": "2026-12-06"}, {"path": "Daily/2026-12-05.md", "date": "2026-12-05"}]
+    [first] = repository.recent_periodic_notes("daily", 1, True, date(2026, 12, 2))
+    assert first["path"] == "Daily/2026-12-01.md" and first["content"].endswith("2026-12-01\n")
+    assert repository.recent_periodic_notes("monthly", 5, False, today) == []

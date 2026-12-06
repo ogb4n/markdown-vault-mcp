@@ -19,6 +19,8 @@ services:
       - "${MCP_HTTP_BIND:-127.0.0.1}:${MCP_HTTP_PORT:-27125}:27125"
     volumes:
       - "${VAULT_DIR:?VAULT_DIR must point at the vault directory}:/vault"
+      # The image has no time zone data: periodic notes need the host's idea of "today".
+      - /etc/localtime:/etc/localtime:ro
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:27125/healthz')"]
       interval: 30s
